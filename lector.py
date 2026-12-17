@@ -46,7 +46,7 @@ import pymupdf
 import zxingcpp
 from PIL import Image
 
-VERSION = '1.5.0'
+VERSION = '1.5.1'
 RATES = [21.0, 10.5, 27.0, 5.0, 2.5]
 TOL = 0.05   # mismo margen que el Worker (redondeos de centavos entre renglones)
 
@@ -765,6 +765,25 @@ def _buscar(cands, clave, clases):
 #  etiqueta pegada a cada número: ROMI, Pans, Sialar…). Se aprende sola de una lectura correcta (IA o persona):
 #  en qué renglón y en qué posición está cada importe. Se aplica solo si todo suma el total del QR al centavo.
 # ---------------------------------------------------------------------------
+def ajustar_redondeo(d, qr):
+    """1.5.1: el QR trae el total redondeado a pesos (Suárez: QR $453.448, PDF $453.447,50). Si los componentes cierran
+    con menos de $1 de diferencia, cada IVA corresponde exacto a su neto y el total del QR no tiene centavos, la diferencia
+    se carga como no gravado (redondeo) para que cierre con lo que figura en ARCA. Devuelve True si ajustó."""
+    if not qr or not qr.get('total'):
+        return False
+    total = d['importes']['total']
+    suma = suma_componentes(d)
+    dif = round(total - suma, 2)
+    if not (TOL < dif < 1) or suma <= 0 or abs(total - round(total)) > 0.001:
+        return False
+    grav = d['importes'].get('gravado') or []
+    if not grav or any(abs(g['neto'] * g['alicuota'] / 100 - g['iva']) > 0.02 for g in grav):
+        return False
+    d['importes']['no_gravado'] = round(d['importes']['no_gravado'] + dif, 2)
+    d['ajuste_redondeo'] = dif
+    return True
+
+
 def filas_numericas(texto):
     """Renglones con 2 o más importes: {header: renglón con texto anterior (normalizado), vals: [importes en orden]}."""
     out, prev = [], ''
@@ -1436,6 +1455,7 @@ def procesar(f, ctx):
             try:
                 g, modelo = gemini_leer(pdf, ctx.get('cuentas') or [], empresas, ref=f"factura #{f['id']} {f.get('archivo_nombre') or ''}".strip())
                 d2 = gemini_a_datos(g, datos_base(qr, h))
+                ajustar_redondeo(d2, qr)
                 if abs(suma_componentes(d2) - d2['importes']['total']) <= TOL:
                     # 1.5.0: queda como "plantilla" con problemas (Cambió el formato): al validarse con ARCA o al confirmarla,
                     # el Worker aprende este formato como otra configuración del proveedor y la próxima ya no usa IA
@@ -1443,7 +1463,10 @@ def procesar(f, ctx):
                     problemas.append(f'El formato de la factura no coincidió con la configuración del proveedor: los importes los leyó {quien_leyo(modelo)} '
                                      'y cierran con el total. Al confirmarla, la app aprende este formato nuevo.')
                 else:
-                    problemas.append(f'Tampoco la lectura de {quien_leyo(modelo)} cerró con el total: completá los importes mirando el PDF.')
+                    # 1.5.1: se deja lo que leyó la IA (corregir unos pesos es mejor que tipear todo); igual va a revisión
+                    dif = round(d2['importes']['total'] - suma_componentes(d2), 2)
+                    d = d2
+                    problemas.append(f'Los importes los leyó {quien_leyo(modelo)} pero no cierran con el total (diferencia ${dif:,.2f}): corregí lo que corresponda mirando el PDF.')
             except ErrorIA as e:
                 problemas.append(f'No se pudo leer con IA en este momento ({e}): completá los importes mirando el PDF o tocá "Volver a leer".')
         d['comprobante']['fecha_vto_pago'] = d['comprobante'].get('fecha_vto_pago') or buscar_vto(texto, pl['config'].get('vto_clave'))
@@ -1495,6 +1518,7 @@ def procesar(f, ctx):
             aviso = corregir_escala_total(d) if not qr else None   # con QR el total es el del QR (ya validado contra el PDF)
             if aviso:
                 problemas.append(aviso)
+            ajustar_redondeo(d, qr)
             if abs(suma_componentes(d) - d['importes']['total']) > TOL:
                 problemas.append(f"La lectura hecha por {quien_leyo(modelo)} no cuadra: componentes {suma_componentes(d):.2f} vs total {d['importes']['total']:.2f}.")
             if not qr:
