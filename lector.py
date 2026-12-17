@@ -46,7 +46,7 @@ import pymupdf
 import zxingcpp
 from PIL import Image
 
-VERSION = '1.4.2'
+VERSION = '1.5.0'
 RATES = [21.0, 10.5, 27.0, 5.0, 2.5]
 TOL = 0.05   # mismo margen que el Worker (redondeos de centavos entre renglones)
 
@@ -473,6 +473,11 @@ def rate_in(label):
         r = float(m.group(1).replace(',', '.'))
         if r in RATES:
             return r
+    # 1.5.0: alícuota escrita después del signo ("I.V.A._____% 21,00", Casa Blanco)
+    for m in re.finditer(r'%\s*(\d{1,2}(?:[.,]\d+)?)\b', str(label)):
+        r = float(m.group(1).replace(',', '.'))
+        if r in RATES:
+            return r
     return None
 
 
@@ -755,11 +760,83 @@ def _buscar(cands, clave, clases):
     return vals
 
 
+# ---------------------------------------------------------------------------
+#  1.5.0: configuración "tabla" (facturas con los títulos en un renglón y los importes en el de abajo, sin
+#  etiqueta pegada a cada número: ROMI, Pans, Sialar…). Se aprende sola de una lectura correcta (IA o persona):
+#  en qué renglón y en qué posición está cada importe. Se aplica solo si todo suma el total del QR al centavo.
+# ---------------------------------------------------------------------------
+def filas_numericas(texto):
+    """Renglones con 2 o más importes: {header: renglón con texto anterior (normalizado), vals: [importes en orden]}."""
+    out, prev = [], ''
+    for l in texto.splitlines():
+        if not l.strip():
+            continue
+        vals = []
+        for t in re.sub(r'\$', ' ', l).split():
+            if t.endswith('%'):
+                continue
+            v = money(t)
+            if v is None and re.fullmatch(r'\d{4,9}', t):   # importe redondeado sin decimales ("2566312")
+                v = float(t)
+            if v is not None:
+                vals.append(v)
+        if len(vals) >= 2:
+            out.append({'header': norm(prev)[:160], 'vals': vals})
+        if re.search(r'[A-Za-z]{3}', l):
+            prev = l
+    return out[:300]
+
+
+def _similitud(a, b):
+    x, y = set(str(a).split()), set(str(b).split())
+    return len(x & y) / len(x | y) if x and y else 0.0
+
+
+def aplicar_tabla(pl, texto, d):
+    import copy
+    tb = pl.get('tabla') or {}
+    total = d['importes']['total']
+    filas = sorted(filas_numericas(texto), key=lambda f: -_similitud(f['header'], tb.get('header', '')))
+    for f in filas:
+        if len(f['vals']) != tb.get('n'):
+            continue
+        d2 = copy.deepcopy(d)
+        vals, dif = {}, None
+        for i, c in enumerate(tb.get('campos', [])):
+            if c.get('dif'):
+                dif = i
+            else:
+                vals[i] = f['vals'][c['idx']]
+        if dif is not None:
+            vals[dif] = round(total - sum(vals.values()), 2)
+            if vals[dif] < 0:
+                continue
+        grav = {}
+        for i, c in enumerate(tb['campos']):
+            v = round(vals[i], 2)
+            if c['tipo'] in ('neto', 'iva'):
+                grav.setdefault(c['alicuota'], {'alicuota': c['alicuota'], 'neto': 0.0, 'iva': 0.0})[c['tipo']] = v
+            elif c['tipo'] == 'perc':
+                d2['percepciones'].append(dict(tipo=c.get('perc_tipo') or 'OTRO', jurisdiccion=c.get('jurisdiccion'), importe=v, descripcion=c.get('descripcion')))
+            else:
+                k = {'nograv': 'no_gravado', 'exento': 'exento', 'otros': 'otros_tributos'}[c['tipo']]
+                d2['importes'][k] = round(d2['importes'][k] + v, 2)
+        d2['importes']['gravado'] = list(grav.values())
+        # el IVA tiene que corresponder al neto (si alguno salió por diferencia, con tolerancia de redondeo)
+        if any(abs(g['neto'] * g['alicuota'] / 100 - g['iva']) > max(1.0, g['neto'] * 0.001) for g in d2['importes']['gravado']):
+            continue
+        if abs(suma_componentes(d2) - total) <= TOL:
+            return d2, []
+    return d, ['La configuración del proveedor no encontró esta vez el renglón de importes.']
+
+
 def aplicar_plantilla(pl, cands, texto, d):
     """Devuelve (datos, problemas). problemas vacío = la factura respeta la configuración."""
     total = d['importes']['total']
     problemas = []
     letra = d['comprobante'].get('letra')
+    if pl.get('modo') == 'tabla':
+        return aplicar_tabla(pl, texto, d)
     if pl.get('sin_iva') or letra in ('B', 'C'):
         extras = []
         for e in pl.get('extras', []):
@@ -1332,7 +1409,19 @@ def procesar(f, ctx):
         problemas.append('El QR del proveedor no trae el importe: el total y el desglose se leyeron del PDF. Verificalos.')
     if pl and not f.get('forzar_ia') and not sin_texto and not qr_sin_importe:
         metodo = 'plantilla' if pl['estado'] == 'activa' else 'plantilla_pendiente'
-        d, problemas = aplicar_plantilla(pl['config'], cands, texto, d)
+        # 1.5.0: un proveedor puede tener varias configuraciones (formatos que usó alguna vez): se prueba cada una
+        import copy
+        base, primero = d, None
+        for v in (pl.get('variantes') or [pl]):
+            dv, pv = aplicar_plantilla(v['config'], cands, texto, copy.deepcopy(base))
+            if primero is None:
+                primero = (dv, pv, v)
+            if not pv:
+                primero = (dv, pv, v)
+                break
+        d, pv, elegida = primero
+        problemas = pv   # (igual que antes: los problemas son los de la configuración)
+        pl = {**pl, 'id': elegida.get('id', pl.get('id')), 'version': elegida.get('version', pl.get('version')), 'config': elegida['config']}
         if problemas and abs(suma_componentes(d) - d['importes']['total']) > TOL and not faltan:
             # El formato cambió: precompletamos con las reglas generales para que la persona solo revise
             sols = resolver(cands, d['importes']['total'])
@@ -1348,9 +1437,11 @@ def procesar(f, ctx):
                 g, modelo = gemini_leer(pdf, ctx.get('cuentas') or [], empresas, ref=f"factura #{f['id']} {f.get('archivo_nombre') or ''}".strip())
                 d2 = gemini_a_datos(g, datos_base(qr, h))
                 if abs(suma_componentes(d2) - d2['importes']['total']) <= TOL:
-                    d, metodo = d2, 'ia'
+                    # 1.5.0: queda como "plantilla" con problemas (Cambió el formato): al validarse con ARCA o al confirmarla,
+                    # el Worker aprende este formato como otra configuración del proveedor y la próxima ya no usa IA
+                    d = d2
                     problemas.append(f'El formato de la factura no coincidió con la configuración del proveedor: los importes los leyó {quien_leyo(modelo)} '
-                                     'y cierran con el total. Revisalos y confirmá.')
+                                     'y cierran con el total. Al confirmarla, la app aprende este formato nuevo.')
                 else:
                     problemas.append(f'Tampoco la lectura de {quien_leyo(modelo)} cerró con el total: completá los importes mirando el PDF.')
             except ErrorIA as e:
@@ -1446,6 +1537,7 @@ def procesar(f, ctx):
         'datos': d, 'qr': qr, 'metodo': metodo, 'problemas': problemas,
         'candidatos': [{k: c[k] for k in ('cls', 'val', 'rate', 'label', 'clave', 'modo')} for c in _dedup(cands)][:400],
         'fechas': fechas_etiquetadas(texto)[:80],
+        'filas': filas_numericas(texto)[:150],
         'texto': texto[:20000],
     }
 
