@@ -1263,6 +1263,9 @@ def detectar_no_comprobante(texto, nombre, doc):
     for rx, motivo in _RE_NO_COMPROBANTE:
         if re.search(rx, cabeza):
             return motivo.capitalize() + ' (no tiene CAE ni QR)'
+    # 1.4.2: notas de "mercadería en acopio" (Doré): formulario con artículos y un total, sin CUIT, IVA ni CAE
+    if re.search(r'MERCADERIA EN ACOPIO', t.upper()):
+        return 'Nota de mercadería en acopio (no tiene CAE ni QR)'
     if len(t.strip()) < 40 and doc.page_count == 1:
         r = doc[0].rect
         if r.width * r.height < 420 * 420:
