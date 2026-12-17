@@ -46,7 +46,7 @@ import pymupdf
 import zxingcpp
 from PIL import Image
 
-VERSION = '1.4.1'
+VERSION = '1.4.2'
 RATES = [21.0, 10.5, 27.0, 5.0, 2.5]
 TOL = 0.05   # mismo margen que el Worker (redondeos de centavos entre renglones)
 
@@ -1338,8 +1338,22 @@ def procesar(f, ctx):
             if len(sols) == 1:
                 d = solucion_a_datos(sols[0], datos_base(qr, h))
                 problemas.append('Los importes se precompletaron con las reglas generales (cuadran con el QR): revisalos y confirmá.')
-        d['comprobante']['fecha_vto_pago'] = buscar_vto(texto, pl['config'].get('vto_clave'))
-        d['emisor']['razon_social'] = pl.get('razon_social')
+        # 2026-12-17: si ni la configuración del proveedor ni las reglas generales sacaron los importes (quedaban en $0
+        # con el total del QR), los lee la IA en vez de dejar la factura vacía para completar a mano.
+        if abs(suma_componentes(d) - d['importes']['total']) > TOL and d['importes']['total'] and os.environ.get('GEMINI_GATEWAY_URL'):
+            try:
+                g, modelo = gemini_leer(pdf, ctx.get('cuentas') or [], empresas, ref=f"factura #{f['id']} {f.get('archivo_nombre') or ''}".strip())
+                d2 = gemini_a_datos(g, datos_base(qr, h))
+                if abs(suma_componentes(d2) - d2['importes']['total']) <= TOL:
+                    d, metodo = d2, 'ia'
+                    problemas.append(f'El formato de la factura no coincidió con la configuración del proveedor: los importes los leyó {quien_leyo(modelo)} '
+                                     'y cierran con el total. Revisalos y confirmá.')
+                else:
+                    problemas.append(f'Tampoco la lectura de {quien_leyo(modelo)} cerró con el total: completá los importes mirando el PDF.')
+            except ErrorIA as e:
+                problemas.append(f'No se pudo leer con IA en este momento ({e}): completá los importes mirando el PDF o tocá "Volver a leer".')
+        d['comprobante']['fecha_vto_pago'] = d['comprobante'].get('fecha_vto_pago') or buscar_vto(texto, pl['config'].get('vto_clave'))
+        d['emisor']['razon_social'] = pl.get('razon_social') or d['emisor'].get('razon_social')
     else:
         sols = []
         if not f.get('forzar_ia') and not sin_texto and not faltan:
