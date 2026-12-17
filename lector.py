@@ -46,7 +46,7 @@ import pymupdf
 import zxingcpp
 from PIL import Image
 
-VERSION = '1.5.1'
+VERSION = '1.5.2'
 RATES = [21.0, 10.5, 27.0, 5.0, 2.5]
 TOL = 0.05   # mismo margen que el Worker (redondeos de centavos entre renglones)
 
@@ -1408,6 +1408,15 @@ def procesar(f, ctx):
     d = datos_base(qr, h)
     if not d['receptor']['cuit']:   # QR sin receptor: se busca un CUIT del grupo en el texto
         d['receptor']['cuit'] = encabezado_texto(texto, empresas).get('doc_receptor')
+    # 1.5.2: QR mal armado por el proveedor (Suárez: receptor "30711625" cortado y CAE vacío). Si el CUIT del receptor del
+    # QR no es válido, se toma el de la sociedad del grupo impreso en el PDF; si el QR no trae CAE, el impreso en el PDF.
+    if qr:
+        ht = encabezado_texto(texto, empresas)
+        rc = d['receptor'].get('cuit')
+        if rc and not cuit_valido(rc) and ht.get('doc_receptor'):
+            d['receptor']['cuit'] = ht['doc_receptor']
+        if not d['comprobante'].get('cae') and ht.get('cae'):
+            d['comprobante']['cae'] = ht['cae']
     if not d['emisor']['cuit']:   # el PDF no trae el CUIT del emisor (Edenor) o vino en otro formato
         d['emisor']['cuit'] = emisor_por_texto(texto, ctx.get('plantillas'))
     cands = candidatos(texto)
