@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import io
 import itertools
@@ -46,7 +47,7 @@ import pymupdf
 import zxingcpp
 from PIL import Image
 
-VERSION = '1.5.3'
+VERSION = '1.5.4'
 RATES = [21.0, 10.5, 27.0, 5.0, 2.5]
 TOL = 0.05   # mismo margen que el Worker (redondeos de centavos entre renglones)
 
@@ -119,6 +120,26 @@ def fecha_iso(s):
     if m:
         return f'{m.group(1)}-{m.group(2)}-{m.group(3)}'
     return None
+
+
+def fecha_impresa_iso(s):
+    """Fecha como figura impresa en una factura argentina (día/mes/año; también "15 12 26"). None si no es una fecha posible."""
+    s = str(s or '').strip()
+    m = re.search(r'(?<!\d)(20\d{2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})(?!\d)', s)
+    if m:
+        y, me, di = (int(x) for x in m.groups())
+    else:
+        m = re.search(r'(?<!\d)(\d{1,2})\s*[-/. ]\s*(\d{1,2})\s*[-/. ]\s*(20\d{2}|\d{2})(?!\d)', s)
+        if not m:
+            return None
+        di, me, y = (int(x) for x in m.groups())
+        if me > 12 and di <= 12:
+            di, me = me, di
+        y = y + 2000 if y < 100 else y
+    try:
+        return datetime.date(y, me, di).isoformat()
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -980,7 +1001,8 @@ ESQUEMA_GEMINI = {
         'tipo_autorizacion': {'type': 'STRING', 'nullable': True, 'enum': ['CAE', 'CAEA', 'CAI', 'CESP'],
                               'description': 'Qué código de autorización trae: CAE (lo normal), CAEA, CAI, o CESP (C.E.S.P., facturas de luz/gas/agua)'},
         'punto_venta': {'type': 'INTEGER', 'nullable': True}, 'numero': {'type': 'INTEGER', 'nullable': True},
-        'fecha_emision': _S('YYYY-MM-DD'), 'fecha_vencimiento_pago': _S('YYYY-MM-DD (no el vencimiento del CAE)'),
+        'fecha_emision': _S('YYYY-MM-DD'), 'fecha_emision_impresa': _S('La fecha de emisión COPIADA TAL CUAL está impresa, con el mismo orden y separadores, sin convertir (ej. 11/12/2026)'),
+        'fecha_vencimiento_pago': _S('YYYY-MM-DD (no el vencimiento del CAE)'),
         'cae': _S('Código de autorización de 14 dígitos (CAE, CAEA, CAI o C.E.S.P.)'),
         'neto_gravado': {'type': 'ARRAY', 'description': 'Una entrada por alícuota de IVA discriminada',
                          'items': {'type': 'OBJECT', 'properties': {'alicuota': {'type': 'NUMBER'}, 'neto': {'type': 'NUMBER'}, 'iva': {'type': 'NUMBER'}},
@@ -1129,7 +1151,8 @@ def gemini_a_datos(g, d):
     c['tipo_arca'] = c.get('tipo_arca') or g.get('tipo_comprobante_arca')
     c['pto_vta'] = c.get('pto_vta') or g.get('punto_venta')
     c['numero'] = c.get('numero') or g.get('numero')
-    c['fecha_emision'] = c.get('fecha_emision') or fecha_iso(g.get('fecha_emision'))
+    # 1.5.4: manda la fecha copiada tal cual está impresa (la conversión la hace el código: la IA puede dar vuelta día y mes)
+    c['fecha_emision'] = c.get('fecha_emision') or fecha_impresa_iso(g.get('fecha_emision_impresa')) or fecha_iso(g.get('fecha_emision'))
     c['cae'] = c.get('cae') or (re.sub(r'\D', '', g.get('cae') or '') or None)
     ta = str(g.get('tipo_autorizacion') or '').upper()
     if ta in ('CAEA', 'CAI', 'CESP') and c.get('tipo_autorizacion', 'CAE') == 'CAE':
