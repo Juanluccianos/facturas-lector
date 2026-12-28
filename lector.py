@@ -47,7 +47,7 @@ import pymupdf
 import zxingcpp
 from PIL import Image
 
-VERSION = '1.5.4'
+VERSION = '1.5.5'
 RATES = [21.0, 10.5, 27.0, 5.0, 2.5]
 TOL = 0.05   # mismo margen que el Worker (redondeos de centavos entre renglones)
 
@@ -438,7 +438,9 @@ def corregir_escala_total(d):
 #  Pares etiqueta → importe
 # ---------------------------------------------------------------------------
 # Jurisdicciones: nombre, siglas y código de Convenio Multilateral (901 CABA … 924 Tucumán, p. ej. "913-MZA", "915-NEU")
-JURIS = [('CABA', r'CABA|CAPITAL FEDERAL|CAP\.? ?FED|AGIP|C\.A\.B\.A|CIUDAD AUTONOMA|\b901\b'),
+# 1.5.5: SIRCIP (percepción unificada de la Comisión Arbitral, desde 12/2026) va primero: no es de una provincia. Ojo: SIRCUPA es otro régimen.
+JURIS = [('SIRCIP', r'SIRCIP'),
+         ('CABA', r'CABA|CAPITAL FEDERAL|CAP\.? ?FED|AGIP|C\.A\.B\.A|CIUDAD AUTONOMA|\b901\b'),
          ('BUENOS AIRES', r'ARBA|BUENOS AIRES|\bPBA\b|BS\.? ?AS|PCIA\.? ?BS|\b902\b'),
          ('CATAMARCA', r'CATAMARCA|\bCAT\b|\b903\b'),
          ('CORDOBA', r'CORDOBA|\bCBA\b|\bCOR\b|PERCCBA|\b904\b'), ('CORRIENTES', r'CORRIENTES|\bCTES\b|\b905\b'),
@@ -453,9 +455,22 @@ JURIS = [('CABA', r'CABA|CAPITAL FEDERAL|CAP\.? ?FED|AGIP|C\.A\.B\.A|CIUDAD AUTO
          ('TIERRA DEL FUEGO', r'TIERRA DEL FUEGO|\bTDF\b|\b923\b'), ('TUCUMAN', r'TUCUMAN|TUC\b|\b924\b')]
 
 
+def _es_sircip(texto):
+    """El renglón es de la SIRCIP. No lo es si después nombra otra: "SIRCIP0.01%: 18.33+CAP.FED-0.50%:" (DHL) es de CABA."""
+    L = norm(texto)
+    return 'SIRCIP' in L and '+' not in L.rsplit('SIRCIP', 1)[1]
+
+
 def juris(label):
     L = norm(label)
+    if 'SIRCIP' in L and not _es_sircip(L):
+        L = L.rsplit('+', 1)[1]
     return next((j for j, rx in JURIS if re.search(rx, L)), None)
+
+
+def _juris_sircip(texto, jurisdiccion):
+    """1.5.5: configuraciones aprendidas antes con la SIRCIP puesta en una provincia: manda lo que dice el renglón."""
+    return 'SIRCIP' if _es_sircip(texto) else jurisdiccion
 
 
 def clasif(label):
@@ -466,7 +481,7 @@ def clasif(label):
         return 'PERC_IVA'
     if re.search(r'PERC.*GANAN', L):
         return 'PERC_GAN'
-    if re.search(r'PERC|IIBB|INGRESOS BRUTOS|AGIP|ARBA|\bIB\b|\bII\.?BB|\bPIB\b', L):
+    if re.search(r'PERC|IIBB|INGRESOS BRUTOS|AGIP|ARBA|\bIB\b|\bII\.?BB|\bPIB\b|SIRCIP', L):
         return 'PERC_IIBB' if (re.search(r'IIBB|INGRESOS BRUTOS|AGIP|ARBA|\bIB\b|II\.?BB|\bPIB\b', L) or juris(label)) else 'PERC_GEN'
     if re.search(r'EXENTO', L) and not re.search(r'NO GRAVADO', L):
         return 'EXENTO'
@@ -753,6 +768,8 @@ def _extra_a_datos(x, d):
         d['importes']['otros_tributos'] = round(d['importes']['otros_tributos'] + x['val'], 2)
     else:
         tipo = {'PERC_IVA': 'IVA', 'PERC_IIBB': 'IIBB', 'PERC_GAN': 'GANANCIAS'}.get(x['cls'], 'OTRO')
+        if _es_sircip(x['label']):
+            tipo = 'IIBB'
         d['percepciones'].append(dict(tipo=tipo, jurisdiccion=juris(x['label']) if tipo == 'IIBB' else None,
                                       importe=x['val'], descripcion=x['label'][:80]))
 
@@ -857,7 +874,7 @@ def aplicar_tabla(pl, texto, d):
             if c['tipo'] in ('neto', 'iva'):
                 grav.setdefault(c['alicuota'], {'alicuota': c['alicuota'], 'neto': 0.0, 'iva': 0.0})[c['tipo']] = v
             elif c['tipo'] == 'perc':
-                d2['percepciones'].append(dict(tipo=c.get('perc_tipo') or 'OTRO', jurisdiccion=c.get('jurisdiccion'), importe=v, descripcion=c.get('descripcion')))
+                d2['percepciones'].append(dict(tipo=c.get('perc_tipo') or 'OTRO', jurisdiccion=_juris_sircip(c.get('descripcion'), c.get('jurisdiccion')), importe=v, descripcion=c.get('descripcion')))
             else:
                 k = {'nograv': 'no_gravado', 'exento': 'exento', 'otros': 'otros_tributos'}[c['tipo']]
                 d2['importes'][k] = round(d2['importes'][k] + v, 2)
@@ -977,7 +994,7 @@ def aplicar_plantilla(pl, cands, texto, d):
     d['importes']['gravado'] = [dict(alicuota=g['alicuota'], neto=round(g['neto'], 2), iva=g['iva']) for g in grav]
     for x in extras:
         if x.get('jurisdiccion') and x['cls'] == 'PERC_IIBB':
-            d['percepciones'].append(dict(tipo='IIBB', jurisdiccion=x['jurisdiccion'], importe=x['val'], descripcion=(x['label'] or '')[:80]))
+            d['percepciones'].append(dict(tipo='IIBB', jurisdiccion=_juris_sircip(x['label'], x['jurisdiccion']), importe=x['val'], descripcion=(x['label'] or '')[:80]))
         else:
             _extra_a_datos(x, d)
     return d, problemas
@@ -1012,7 +1029,7 @@ ESQUEMA_GEMINI = {
         'otros_tributos': _N('Otros tributos que no son percepciones (impuestos internos, tasas)'),
         'percepciones': {'type': 'ARRAY', 'items': {'type': 'OBJECT', 'properties': {
             'tipo': {'type': 'STRING', 'enum': ['IVA', 'IIBB', 'GANANCIAS', 'MUNICIPAL', 'OTRO']},
-            'jurisdiccion': _S('Provincia para IIBB'), 'importe': {'type': 'NUMBER'}, 'descripcion': _S('Texto tal como figura')},
+            'jurisdiccion': _S('Provincia para IIBB. Si el renglón dice SIRCIP, poné SIRCIP (no una provincia)'), 'importe': {'type': 'NUMBER'}, 'descripcion': _S('Texto tal como figura')},
             'required': ['tipo', 'importe']}},
         'total': _N('Importe total'), 'cbu': _S('CBU de 22 dígitos si figura'),
         'local_detectado': _S('Local / sucursal / dirección de entrega del receptor si figura'),
@@ -1063,6 +1080,7 @@ def gemini_leer(pdf_bytes, cuentas, empresas=None, ref=None):
               'PRECISIÓN ANTE TODO: si un dato no se lee con seguridad, null (nunca completes dígitos por deducción). '
               'Importes como número con punto decimal. No inventes: si algo no figura, null. Leé una sola copia si hay original/duplicado. '
               'Neto + IVA + no gravado + exento + otros tributos + percepciones debe dar el total. '
+              'Si hay un detalle de percepciones de Ingresos Brutos por provincia, cargá cada una por separado (SIRCIP es una más). '
               'Si el comprobante está en moneda extranjera (p. ej. "valores expresados en dólares"), todos los importes van '
               'en ESA moneda, sin convertir a pesos. '
               'Las facturas de luz, gas o agua suelen ser "Liquidación de Servicios Públicos" (tipo 17 si es A, 18 si es B) '
@@ -1132,6 +1150,8 @@ def gemini_a_datos(g, d):
     for p in g.get('percepciones') or []:
         if num(p.get('importe')):
             tipo = str(p.get('tipo') or 'OTRO').upper()
+            if 'SIRCIP' in norm(p.get('jurisdiccion')) or _es_sircip(p.get('descripcion')):
+                tipo, p = 'IIBB', {**p, 'jurisdiccion': 'SIRCIP'}
             d['percepciones'].append(dict(tipo=tipo, jurisdiccion=juris(p.get('jurisdiccion') or p.get('descripcion') or '') if tipo == 'IIBB' else None,
                                           importe=num(p['importe']), descripcion=p.get('descripcion')))
     d['es_comprobante_fiscal'] = g.get('es_comprobante_fiscal', True) is not False
