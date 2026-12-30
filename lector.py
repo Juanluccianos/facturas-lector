@@ -1118,7 +1118,7 @@ def gemini_leer(pdf_bytes, cuentas, empresas=None, ref=None):
         ESTADO_GEMINI['ultima'] = time.time()
     if res.get('ok'):
         for a in res.get('avisos') or []:
-            print(f'  IA: {a}')
+            print('  IA: con aviso (se ve en la app)')
         return res['datos'], res.get('modelo')
     err = ErrorIA(res.get('mensaje') or 'No se pudo leer con IA.', res.get('categoria') or 'desconocido', bool(res.get('definitivo')), res.get('reintentar_en_s') or 300)
     if not err.definitivo and err.categoria in SIN_IA_AHORA:
@@ -1651,8 +1651,8 @@ def main():
             r = _req('POST', f"/api/lector/resultado/{f['id']}", res)
             modelo_ia = ((res.get('datos') or {}).get('lectura') or {}).get('modelo')
             metodo_txt = f"ia ({modelo_ia})" if res['metodo'] == 'ia' and modelo_ia else res['metodo']
-            print(f"  #{f['id']} {f.get('archivo_nombre') or ''}: {metodo_txt} → {r.get('estado')}"
-                  + (f" ({'; '.join(res['problemas'])})" if res['problemas'] else ''))
+            # Este registro es público: va el número de factura y el estado, sin nombre de archivo, proveedor ni detalle (eso se ve en la app)
+            print(f"  #{f['id']}: {metodo_txt} → {r.get('estado')}" + (f" ({len(res['problemas'])} observaciones)" if res['problemas'] else ''))
         except ErrorIA as e:
             print(f"  #{f['id']}: lectura con IA no disponible ({e.categoria}): {e.mensaje}")
             try:
@@ -1660,12 +1660,12 @@ def main():
             except Exception as e2:
                 print(f'  #{f["id"]}: no pude informar el error al Worker: {e2}', file=sys.stderr)
         except Exception as e:
-            traceback.print_exc()
+            print('  ' + ' <- '.join(f'{t.name}:{t.lineno}' for t in reversed(traceback.extract_tb(e.__traceback__)[-4:])))   # dónde falló, sin datos
             try:
                 _req('POST', f"/api/lector/resultado/{f['id']}", {'error': f'{type(e).__name__}: {e}'[:800]})
             except Exception as e2:
                 print(f'  #{f["id"]}: no pude informar el error al Worker: {e2}', file=sys.stderr)
-            print(f"  #{f['id']}: ERROR {e}")
+            print(f"  #{f['id']}: ERROR {type(e).__name__}")
 
 
 if __name__ == '__main__':
